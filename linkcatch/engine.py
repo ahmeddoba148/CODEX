@@ -156,9 +156,7 @@ def normalize(info):
 def youtube_profile(name):
     if name=='pot':
         return {'extractor_args':{'youtube':{'player_client':['mweb']},'youtubepot-bgutilscript':{'server_home':[os.getenv('BGUTIL_HOME','/opt/bgutil/server')]}}}
-    if name == 'android_api':
-        return {'extractor_args': {'youtube': {'player_client': ['android_vr'], 'player_skip': ['webpage', 'configs'], 'innertube_host': ['youtubei.googleapis.com']}}}
-    return {'impersonate': ImpersonateTarget.from_str('chrome')}
+    return {}
 
 def extraction_profile(name):
     if name=='twitter_syndication':
@@ -209,7 +207,15 @@ def resolve_tiktok(url):
 def analyze_video(url, base, downloader=None):
     downloader=downloader or yt_dlp.YoutubeDL
     host=(urlsplit(url).hostname or '').lower()
-    profiles=['pot', 'browser'] if on_domain(host,'youtube.com','youtu.be','youtube-nocookie.com') else ['default','twitter_syndication'] if host in ('x.com','www.x.com','twitter.com','www.twitter.com','mobile.twitter.com') else ['default']
+    youtube=on_domain(host,'youtube.com','youtu.be','youtube-nocookie.com')
+    # Prefer the release's maintained YouTube defaults and signed CDN formats.
+    # Retain the existing mweb profile when the normal route exposes no media.
+    if youtube:
+        profiles=['default','pot'] if downloader is not PublicYoutubeDL else ['default']
+    elif on_domain(host,'x.com','twitter.com'):
+        profiles=['default','twitter_syndication']
+    else:
+        profiles=['default']
     last=None
     for profile in profiles:
         opt=dict(base)
@@ -224,6 +230,8 @@ def analyze_video(url, base, downloader=None):
             return public, selectors, ydl.sanitize_info(info)
         except Exception as exc:
             last=exc
+            if isinstance(exc,ValueError) and str(exc) in ('PLAYLIST','LIVE','TOO_LONG','DRM','BLOCKED_ADDRESS'):
+                raise
             if profile=='default':
                 if on_domain(host,'tiktok.com') and any(s in str(exc).lower() for s in ('blocked','403','429','10204')):
                     try:
@@ -255,11 +263,15 @@ def main():
     if downloader is yt_dlp.YoutubeDL and on_domain(host,'facebook.com','fb.watch'):
         opt['impersonate']=ImpersonateTarget.from_str('chrome-99')
     if data['action']=='analyze':
+        media=None
         if on_domain(host,'tiktok.com') and data.get('resolver'):
-            media=tiktok_resolver_info(data['url'],data['resolver'])
-            public,selectors=normalize(media)
-            for selector in selectors.values():selector['_provider']='tikwm'
-        else:
+            try:
+                media=tiktok_resolver_info(data['url'],data['resolver'])
+                public,selectors=normalize(media)
+                for selector in selectors.values():selector['_provider']='tikwm'
+            except (ValueError,TypeError,AttributeError):
+                media=None
+        if media is None:
             public, selectors, media = analyze_video(data['url'], opt, downloader)
         emit(dict(result=public, selectors=selectors, media=media))
     else:
@@ -293,7 +305,6 @@ def main():
                 try:
                     download_media(ydl,data['media'])
                 except Exception:
-                    if on_domain(host,'youtube.com','youtu.be','youtube-nocookie.com'):raise
                     for partial in output.iterdir():
                         if partial.is_file():partial.unlink()
                     if provider=='tikwm':download_media(ydl,resolve_tiktok(data['url']))

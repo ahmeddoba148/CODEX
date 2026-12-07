@@ -12,7 +12,7 @@ Do not expose the API key to browser code. The Site proxies only fixed API paths
 
 Jobs are ephemeral with a 30-minute TTL. Restarting the service invalidates jobs. Downloads allow 20-minute videos, 300 MiB total output, one concurrent worker, 8 queued/running jobs and 64 retained job records. Free Render instances may sleep; the frontend displays a wake-up state. This is not a high-volume public service.
 
-The yt-dlp nightly, token plugin, token-provider image and Deno are pinned. Update them together after checking platform regressions. The token provider runs as an on-demand local script; no unauthenticated token-server port is exposed. Extracted media metadata is retained privately in job memory and reused for downloads. Public non-YouTube downloads refresh the source once if the cached media URL fails.
+The yt-dlp release, token plugin, token-provider image and Deno are pinned. Update them together after checking platform regressions. The token provider runs as an on-demand local script; no unauthenticated token-server port is exposed. Extracted media metadata is retained privately in job memory and reused for downloads. Downloads refresh the source once if the cached media URL fails.
 
 ## Local
 
