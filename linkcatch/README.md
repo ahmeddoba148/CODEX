@@ -14,6 +14,8 @@ Jobs are ephemeral with a 30-minute TTL. Restarting the service invalidates jobs
 
 The yt-dlp release, token plugin, token-provider image and Deno are pinned. Update them together after checking platform regressions. The token provider runs as an on-demand local script; no unauthenticated token-server port is exposed. Extracted media metadata is retained privately in job memory and reused for downloads. Downloads refresh the source once if the cached media URL fails.
 
+For public Snapchat Spotlight posts, prefer the MP4 advertised by the current page's Open Graph metadata. Use the guarded transport for the post and file, verify that the redirected post keeps the original video ID when present, and accept video only from the expected Snapchat CDN hosts. Fall back to yt-dlp for earlier page layouts.
+
 ## Local
 
 Install FFmpeg and Deno, run `pip install -r requirements.txt`, set `ENGINE_API_KEY`, then `uvicorn app:app --host 127.0.0.1 --port 10000`. For open-web media conversion, mirror the Dockerfile's local-media-tools symlinks and set `LOCAL_MEDIA_TOOLS` to that directory.

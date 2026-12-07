@@ -6,7 +6,7 @@ os.environ['ENGINE_API_KEY']='test-only-'+'x'*40
 sys.path.insert(0,os.path.dirname(__file__))
 from fastapi.testclient import TestClient
 import app
-from engine import normalize, check_address, tiktok_resolver_info, analyze_video
+from engine import normalize, check_address, tiktok_resolver_info, analyze_video, spotlight_info
 
 class EngineTests(unittest.TestCase):
     def test_download_request_is_idempotent_and_delivery_is_tracked(self):
@@ -176,6 +176,23 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(data['options'][0]['audio'])
         self.assertEqual(selectors['v0']['format'],'0')
         self.assertIn('mp3',selectors)
+
+    def test_current_spotlight_public_metadata(self):
+        url='https://www.snapchat.com/spotlight/video123'
+        canonical='https://www.snapchat.com/@creator/spotlight/video123'
+        html='''<meta property="og:video:type" content="video/mp4" />
+                <meta property="og:video:secure_url" content="https://cf-st.sc-cdn.net/d/file?mo=a%2Fb&amp;uc=46"/>
+                <meta property="og:video:height" content="960"/>
+                <meta property="og:title" content="Testing &amp; sharing"/>'''
+        info=spotlight_info(url,canonical,html)
+        self.assertEqual(info['formats'][0]['url'],'https://cf-st.sc-cdn.net/d/file?mo=a%2Fb&uc=46')
+        result,selectors=normalize(info)
+        self.assertEqual(result['title'],'Testing & sharing')
+        self.assertEqual(result['options'][0]['label'],'960p')
+        self.assertIn('mp3',selectors)
+        for bad in (canonical.replace('video123','video456'),canonical.replace('www.snapchat.com','example.org')):
+            with self.assertRaises(ValueError):spotlight_info(url,bad,html)
+        with self.assertRaises(ValueError):spotlight_info(url,canonical,html.replace('cf-st.sc-cdn.net','example.org'))
 
     def test_drm_live_and_playlists_rejected(self):
         for info in [{'_type':'playlist'},{'is_live':True},{'has_drm':True},{'duration':1201}]:

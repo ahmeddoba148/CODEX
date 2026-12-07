@@ -1,6 +1,7 @@
 """Isolated yt-dlp process. Only JSON result/progress is written to stdout."""
 import sys, json, socket, os, re
 from pathlib import Path
+from html.parser import HTMLParser
 
 from public_network import public_url, public_address
 
@@ -19,6 +20,7 @@ from urllib.request import Request, urlopen
 from yt_dlp.networking.impersonate import ImpersonateTarget
 from yt_dlp.networking._urllib import UrllibRH, RedirectHandler
 from yt_dlp.downloader.external import FFmpegFD
+from yt_dlp.utils import parse_duration
 
 # For open-web URLs, keep every connect (including redirects and HLS fragments)
 # in the guarded stdlib transport. FFmpeg is only used on local media files.
@@ -44,6 +46,79 @@ def forbid_network_ffmpeg(*args, **kwargs):
 
 def on_domain(host, *domains):
     return any(host == domain or host.endswith('.'+domain) for domain in domains)
+
+SNAP_HOSTS = ('snapchat.com', 'www.snapchat.com')
+SNAP_MEDIA_HOSTS = ('cf-st.sc-cdn.net', 'bolt-gcdn.sc-cdn.net')
+SNAP_POST = re.compile(r'/(?:@[^/]+/)?spotlight/([A-Za-z0-9_-]+)/?')
+SNAP_SHARE = re.compile(r'/t/[A-Za-z0-9_-]+/?')
+
+class SpotlightMetadata(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.meta = {}
+        self.videos = []
+        self.in_json_ld = False
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        if tag == 'script':
+            self.in_json_ld = fields.get('type') == 'application/ld+json'
+        if tag != 'meta': return
+        key = fields.get('property') or ''
+        if key.startswith('og:') and fields.get('content'):
+            self.meta.setdefault(key, fields['content'])
+
+    def handle_endtag(self, tag):
+        if tag == 'script': self.in_json_ld = False
+
+    def handle_data(self, data):
+        if not self.in_json_ld: return
+        try:
+            item = json.loads(data)
+        except (ValueError, RecursionError):
+            return
+        if isinstance(item, dict) and item.get('@type') == 'VideoObject':
+            self.videos.append(item)
+
+def spotlight_info(url, resolved, html):
+    original = urlsplit(url)
+    final = urlsplit(resolved)
+    match = SNAP_POST.fullmatch(final.path)
+    requested = SNAP_POST.fullmatch(original.path)
+    if final.scheme != 'https' or final.hostname not in SNAP_HOSTS or not match:
+        raise ValueError('UNAVAILABLE')
+    if requested and requested[1] != match[1]:
+        raise ValueError('UNAVAILABLE')
+    parser = SpotlightMetadata()
+    parser.feed(html)
+    meta = parser.meta
+    if meta.get('og:video:type') != 'video/mp4':
+        raise ValueError('NO_FORMATS')
+    media = public_url(meta.get('og:video:secure_url') or meta.get('og:video') or '')
+    target = urlsplit(media)
+    if target.scheme != 'https' or target.hostname not in SNAP_MEDIA_HOSTS:
+        raise ValueError('NO_FORMATS')
+    height = meta.get('og:video:height') or ''
+    details = next((item for item in parser.videos if item.get('contentUrl') == media), {})
+    title, duration = details.get('name'), details.get('duration')
+    return dict(id=match[1], title=(title if isinstance(title, str) else None) or meta.get('og:title') or 'Snapchat Spotlight',
+                duration=parse_duration(duration) if isinstance(duration, str) else None,
+                extractor_key='SnapchatSpotlight', thumbnail=meta.get('og:image'),
+                formats=[dict(format_id='spotlight', url=media, ext='mp4', protocol='https',
+                              height=int(height) if re.fullmatch(r'[0-9]{1,4}', height) else None)])
+
+def extract_video(ydl, url, guarded):
+    parts = urlsplit(url)
+    if (guarded and parts.scheme == 'https' and parts.hostname in SNAP_HOSTS
+            and (SNAP_POST.fullmatch(parts.path) or SNAP_SHARE.fullmatch(parts.path))):
+        with ydl.urlopen(url) as response:
+            page = response.read(2*1024*1024+1)
+            if len(page) <= 2*1024*1024:
+                try:
+                    return spotlight_info(url, response.url, page.decode('utf-8', errors='replace'))
+                except ValueError:
+                    pass
+    return ydl.extract_info(url, download=False)
 
 # The existing provider profiles use browser impersonation only on their
 # established permalink routes. All other URLs use the guarded transport.
@@ -223,7 +298,7 @@ def analyze_video(url, base, downloader=None):
         if downloader is PublicYoutubeDL:opt.pop('impersonate',None)
         try:
             with downloader(opt) as ydl:
-                info=ydl.extract_info(url,download=False)
+                info=extract_video(ydl,url,downloader is PublicYoutubeDL)
             public, selectors=normalize(info)
             if profile!='default':
                 for selector in selectors.values():selector['_profile']=profile
@@ -309,10 +384,10 @@ def main():
                         if partial.is_file():partial.unlink()
                     if provider=='tikwm':download_media(ydl,resolve_tiktok(data['url']))
                     else:
-                        fresh=ydl.extract_info(data['url'],download=False)
+                        fresh=extract_video(ydl,data['url'],downloader is PublicYoutubeDL)
                         download_media(ydl,fresh)
             else:
-                fresh=ydl.extract_info(data['url'],download=False)
+                fresh=extract_video(ydl,data['url'],downloader is PublicYoutubeDL)
                 download_media(ydl,fresh)
         files=[p for p in output.iterdir() if p.is_file() and p.suffix not in ('.part','.ytdl','.json')]
         if len(files)!=1: raise ValueError('DOWNLOAD_FAILED')
