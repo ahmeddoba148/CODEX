@@ -9,7 +9,11 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 ENV DENO_DIR=/opt/bgutil/server/.cache/deno DENO_NO_PROMPT=1 DENO_NO_UPDATE_CHECK=1
 RUN cd /opt/bgutil/server && deno cache --frozen src/generate_once.ts
-COPY app.py engine.py ./
+COPY app.py engine.py public_network.py media-tool.py ./
+RUN mkdir -p /app/local-media-tools \
+  && ln -s /app/media-tool.py /app/local-media-tools/ffmpeg \
+  && ln -s /app/media-tool.py /app/local-media-tools/ffprobe \
+  && chmod +x /app/media-tool.py
 RUN useradd --create-home appuser && mkdir -p /tmp/linkcatch && chown -R appuser:appuser /app /tmp/linkcatch /opt/bgutil
 USER appuser
 ENV PYTHONUNBUFFERED=1 BGUTIL_HOME=/opt/bgutil/server

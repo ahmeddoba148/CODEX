@@ -1,10 +1,11 @@
-import asyncio, json, os, re, secrets, shutil, sys, time, socket, ipaddress, unicodedata, mimetypes
+import asyncio, json, os, re, secrets, shutil, sys, time, unicodedata, mimetypes
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlsplit, parse_qsl, urlencode, quote
+from urllib.parse import urlsplit, parse_qsl, quote
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from public_network import public_url
 
 ROOT=Path(__file__).parent
 DATA=Path(os.getenv('DATA_DIR','/tmp/linkcatch'))
@@ -14,7 +15,6 @@ JOBS={}
 ALIASES={}
 SLOTS=asyncio.Semaphore(1)
 TTL=1800
-DOMAINS=('youtube.com','youtu.be','youtube-nocookie.com','instagram.com','facebook.com','fb.watch','fb.com','tiktok.com','twitter.com','x.com','vimeo.com','dailymotion.com','dai.ly','reddit.com','redd.it','pinterest.com','pin.it','twitch.tv','clips.twitch.tv','snapchat.com','threads.net','threads.com','bsky.app','tumblr.com','linkedin.com')
 ERRORS={
  'AUTH_REQUIRED':'الفيديو يحتاج تسجيل دخول أو تحقق من المنصة. جرّب رابط فيديو عام آخر.',
  'PLATFORM_BLOCKED':'المنصة رفضت الاتصال من سيرفر التحميل. هذا الرابط لا يمكن تحميله حاليًا من الموقع.',
@@ -22,7 +22,9 @@ ERRORS={
  'UNSUPPORTED':'هذا الرابط غير مدعوم حاليًا. استخدم الرابط المباشر لمنشور يحتوي على فيديو.',
  'EXTRACTION_FAILED':'تعذّر استخراج الفيديو. تأكد أن المنشور عام وأن الرابط يفتح مباشرة.',
  'RESOLVER_FAILED':'تعذّر تجهيز رابط تحميل صالح لهذا الفيديو. حاول مرة أخرى بعد قليل.',
- 'NO_FORMATS':'لم تظهر صيغ قابلة للتحميل لهذا الفيديو.',
+ 'NO_FORMATS':'لم يجد الموقع فيديو أو صوتًا قابلًا للتحميل في الرابط.',
+ 'NO_AUDIO':'الفيديو لا يحتوي على مسار صوت يمكن تحويله إلى MP3.',
+ 'BLOCKED_ADDRESS':'الرابط أو إحدى وجهاته ليست عنوان ويب عامًا مدعومًا.',
  'TOO_LONG':'الحد الحالي للفيديو 20 دقيقة.', 'TOO_LARGE':'الحد الحالي لحجم التحميل 300 ميجابايت.',
  'DRM':'هذا الفيديو محمي ولا يتوفر للتحميل.', 'LIVE':'البث المباشر غير مدعوم.',
  'PLAYLIST':'ألصق رابط فيديو واحد بدل قائمة تشغيل أو ألبوم.',
@@ -63,13 +65,8 @@ class Download(BaseModel):
     request_id:str|None=Field(default=None,pattern=r'^[A-Za-z0-9_-]{20,60}$')
 
 def valid_url(value):
-    try:
-        url=urlsplit(value.strip())
-        host=(url.hostname or '').lower().rstrip('.')
-        if url.scheme!='https' or url.username or url.password or url.port not in (None,443): raise ValueError()
-        if not any(host==d or host.endswith('.'+d) for d in DOMAINS): raise ValueError()
-        return url.geturl()
-    except (ValueError,TypeError): raise HTTPException(400,'ألصق رابط HTTPS من إحدى منصات التواصل المدعومة.')
+    try: return public_url(value.strip())
+    except (ValueError,TypeError,UnicodeError): raise HTTPException(400,'ألصق رابط فيديو عام يبدأ بـ http:// أو https://.')
 
 def media_key(value):
     url=urlsplit(value);host=(url.hostname or '').lower()
@@ -80,11 +77,12 @@ def media_key(value):
         if host==domain or host.endswith('.'+domain):
             match=re.search(pattern,url.path)
             if match:return name+':'+match[1]
-    if host.endswith('facebook.com'):
+    if host=='facebook.com' or host.endswith('.facebook.com'):
         video=dict(parse_qsl(url.query)).get('v')
         if video and video.isdigit():return 'facebook:'+video
-    query=urlencode([(k,v) for k,v in parse_qsl(url.query) if not k.lower().startswith('utm_') and k.lower() not in ('fbclid','igsh','igshid')])
-    return host+url.path+'?'+query
+    # Preserve parameters, encoding and order for signed media URLs.
+    return url._replace(fragment='').geturl()
+
 
 def prune_jobs():
     now=time.monotonic()
@@ -114,7 +112,7 @@ async def run_engine(job,payload,timeout):
     async with SLOTS:
         job['state']='running'
         try:
-            process=await asyncio.create_subprocess_exec(sys.executable,str(ROOT/'engine.py'),stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL,start_new_session=True,limit=2*1024*1024)
+            process=await asyncio.create_subprocess_exec(sys.executable,str(ROOT/'engine.py'),stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL,start_new_session=True,limit=2*1024*1024,env={k:v for k,v in os.environ.items() if k not in ('ENGINE_API_KEY','RENDER_API_KEY')})
             process.stdin.write(json.dumps(payload).encode())
             await process.stdin.drain()
             process.stdin.close()
@@ -147,7 +145,7 @@ async def run_engine(job,payload,timeout):
             if job['state']=='error' and job['kind']=='download': shutil.rmtree(DATA/job['id'],ignore_errors=True)
 
 @app.get('/health')
-async def health(): return {'ok':True,'engine':'yt-dlp','version':14}
+async def health(): return {'ok':True,'engine':'yt-dlp','version':15}
 
 @app.post('/analyze',status_code=202)
 async def analyze(body:Analyze):

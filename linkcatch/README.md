@@ -8,7 +8,7 @@ Create a Docker web service from this folder. If this folder is `linkcatch` in t
 
 Configure the Site runtime secrets `ENGINE_URL` (the HTTPS Render origin) and `ENGINE_API_KEY` (same value), then redeploy the Site.
 
-Do not expose the API key to browser code. The Site proxies only fixed API paths, and downloads stream through the proxy. No cookies, browser profiles, login credentials or DRM bypass are used. Public videos may still be restricted by platform anti-bot rules or cloud IP blocks. Supported domains are listed in app.py; actual extractor availability depends on yt-dlp and platform changes.
+Do not expose the API key to browser code. The Site proxies only fixed API paths, and downloads stream through the proxy. No cookies, browser profiles, login credentials or DRM bypass are used. Public videos may still be restricted by platform anti-bot rules or cloud IP blocks. Public HTTP(S) pages, embeds and direct media can be analyzed, including domains outside the social platforms list. Availability depends on yt-dlp and each source. Open-web requests use the guarded stdlib transport, with checks on redirects, DNS and actual connections; FFmpeg/FFprobe consume local media only.
 
 Jobs are ephemeral with a 30-minute TTL. Restarting the service invalidates jobs. Downloads allow 20-minute videos, 300 MiB total output, one concurrent worker, 8 queued/running jobs and 64 retained job records. Free Render instances may sleep; the frontend displays a wake-up state. This is not a high-volume public service.
 
@@ -16,6 +16,6 @@ The yt-dlp nightly, token plugin, token-provider image and Deno are pinned. Upda
 
 ## Local
 
-Install FFmpeg and Deno, run `pip install -r requirements.txt`, set `ENGINE_API_KEY`, then `uvicorn app:app --host 127.0.0.1 --port 10000`.
+Install FFmpeg and Deno, run `pip install -r requirements.txt`, set `ENGINE_API_KEY`, then `uvicorn app:app --host 127.0.0.1 --port 10000`. For open-web media conversion, mirror the Dockerfile's local-media-tools symlinks and set `LOCAL_MEDIA_TOOLS` to that directory.
 
 TikTok IP-block failures retry once using the public TikWM resolver. This shares only the public post URL with TikWM, prefers the watermarked video and retains all size/duration limits. Availability depends on that external API; only public media are supported. The phone can resolve the public post without credentials when datacenter requests fail. Resolver media must match a TikTok-owned HTTPS CDN host and the requested video ID.

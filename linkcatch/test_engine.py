@@ -90,8 +90,8 @@ class EngineTests(unittest.TestCase):
 
     def test_hls_audio_without_codec_is_merged(self):
         info={'title':'Twitter regression','formats':[
-            {'format_id':'hls-audio','vcodec':'none','acodec':None,'ext':'mp4','protocol':'m3u8_native','url':'https://public.test/audio.m3u8'},
-            {'format_id':'hls-video','height':720,'vcodec':'avc1','acodec':'none','ext':'mp4','protocol':'m3u8_native','url':'https://public.test/video.m3u8'}]}
+            {'format_id':'hls-audio','vcodec':'none','acodec':None,'ext':'mp4','protocol':'m3u8_native','url':'https://example.org/audio.m3u8'},
+            {'format_id':'hls-video','height':720,'vcodec':'avc1','acodec':'none','ext':'mp4','protocol':'m3u8_native','url':'https://example.org/video.m3u8'}]}
         data,selectors=normalize(info)
         self.assertTrue(data['options'][0]['audio'])
         self.assertEqual(data['options'][0]['ext'],'mp4')
@@ -113,12 +113,31 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):tiktok_resolver_info(url,response)
         response['data']['wmplay']='https://attacker.example/video.mp4'
         with self.assertRaises(ValueError):tiktok_resolver_info(url,response)
-    def test_private_and_unrelated_urls_rejected(self):
-        for url in ['http://youtube.com/a','https://127.0.0.1/a','https://youtube.com.attacker.test/a','https://youtube.com@127.0.0.1/a','https://youtube.com:8443/a','file:///etc/passwd']:
+    def test_public_urls_and_private_destinations(self):
+        for url in ['https://127.0.0.1/a','https://127.1/a','https://[::ffff:127.0.0.1]/a','https://localhost/a','https://service.internal/a','https://example.net\\@other.net/a','https://youtube.com@127.0.0.1/a','https://youtube.com:8443/a','file:///etc/passwd']:
             with self.subTest(url=url),self.assertRaises(Exception):app.valid_url(url)
         self.assertEqual(app.valid_url('https://www.youtube.com/watch?v=test'),'https://www.youtube.com/watch?v=test')
         for address in [('127.0.0.1',80),('10.0.0.1',443),('169.254.169.254',80),('::1',80)]:
             with self.assertRaises(OSError):check_address(address)
+
+    def test_mp3_prefers_audio_then_smaller_video_with_audio(self):
+        base={'ext':'mp4','url':'https://example.org/video','protocol':'https','vcodec':'avc1'}
+        silent={**base,'format_id':'silent','height':240,'acodec':'none'}
+        low={**base,'format_id':'small+A','height':360,'acodec':'aac'}
+        high={**base,'format_id':'large','height':1080,'acodec':'aac'}
+        audio={**base,'format_id':'audio','ext':'m4a','vcodec':'none','acodec':'aac'}
+        _,selectors=normalize({'formats':[high,silent,low,audio]})
+        self.assertEqual(selectors['mp3']['format'],'best*[format_id="audio"]/best*[format_id="small+A"]/best*[format_id="large"]')
+        self.assertNotIn('mp3',normalize({'formats':[silent]})[1])
+        with self.assertRaisesRegex(ValueError,'NO_FORMATS'):
+            normalize({'formats':[dict(base,format_id='html',ext='html')]})
+
+    def test_generic_links_keep_signed_parameters(self):
+        url='https://media.example.org/file.mp4?token=a%2Fb&part=1&part=2'
+        self.assertEqual(app.valid_url(url),url)
+        self.assertEqual(app.media_key(url),url)
+        self.assertNotEqual(app.media_key(url),app.media_key(url+'&utm_source=signed'))
+        self.assertEqual(app.valid_url('http://example.org/video'), 'http://example.org/video')
 
     def test_tiktok_api_watermark_url_falls_back_to_valid_cdn_copy(self):
         # Actual failing post from the user's screenshot, 2026-10-18.
@@ -140,9 +159,9 @@ class EngineTests(unittest.TestCase):
 
     def test_separate_video_and_audio_are_merged_and_sizes_summed(self):
         info={'title':'Test','formats':[
-          {'format_id':'137','height':1080,'vcodec':'avc1','acodec':'none','ext':'mp4','protocol':'https','url':'https://public.test/video','filesize':1000},
-          {'format_id':'140','vcodec':'none','acodec':'aac','ext':'m4a','protocol':'https','url':'https://public.test/audio','filesize':100},
-          {'format_id':'18','height':360,'vcodec':'avc1','acodec':'aac','ext':'mp4','protocol':'https','url':'https://public.test/combined','filesize':500}]}
+          {'format_id':'137','height':1080,'vcodec':'avc1','acodec':'none','ext':'mp4','protocol':'https','url':'https://example.org/video','filesize':1000},
+          {'format_id':'140','vcodec':'none','acodec':'aac','ext':'m4a','protocol':'https','url':'https://example.org/audio','filesize':100},
+          {'format_id':'18','height':360,'vcodec':'avc1','acodec':'aac','ext':'mp4','protocol':'https','url':'https://example.org/combined','filesize':500}]}
         data,selectors=normalize(info)
         self.assertEqual(data['options'][0]['label'],'1080p')
         self.assertEqual(data['options'][0]['size'],1100)
@@ -152,7 +171,7 @@ class EngineTests(unittest.TestCase):
         self.assertIn('mp3',selectors)
 
     def test_unknown_codecs_keep_direct_video(self):
-        data, selectors = normalize({'title':'Snap', 'formats':[{'format_id':'0','height':960,'ext':'mp4','protocol':'https','url':'https://public.test/video'}]})
+        data, selectors = normalize({'title':'Snap', 'formats':[{'format_id':'0','height':960,'ext':'mp4','protocol':'https','url':'https://example.org/video'}]})
         self.assertEqual(data['options'][0]['label'],'960p')
         self.assertTrue(data['options'][0]['audio'])
         self.assertEqual(selectors['v0']['format'],'0')

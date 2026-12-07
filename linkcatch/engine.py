@@ -1,35 +1,63 @@
 """Isolated yt-dlp process. Only JSON result/progress is written to stdout."""
-import sys, json, socket, ipaddress, os, re
+import sys, json, socket, os, re
 from pathlib import Path
 
-# Enforce public network destinations for Python downloader connections.
+from public_network import public_url, public_address
+
 _original_connect = socket.socket.connect
 _original_connect_ex = socket.socket.connect_ex
 def check_address(address):
-    if isinstance(address, tuple):
-        host = address[0].split('%')[0]
-        try:
-            ip = ipaddress.ip_address(host)
-        except ValueError:
-            for record in socket.getaddrinfo(host, address[1], type=socket.SOCK_STREAM):
-                if not ipaddress.ip_address(record[4][0]).is_global:
-                    raise OSError('Non-public network destination blocked')
-        else:
-            if not ip.is_global:
-                raise OSError('Non-public network destination blocked')
+    public_address(address)
 def safe_connect(self, address):
-    check_address(address)
-    return _original_connect(self, address)
+    return _original_connect(self, public_address(address))
 def safe_connect_ex(self, address):
-    check_address(address)
-    return _original_connect_ex(self, address)
-socket.socket.connect = safe_connect
-socket.socket.connect_ex = safe_connect_ex
+    return _original_connect_ex(self, public_address(address))
 
 import yt_dlp
 from urllib.parse import urlsplit, urlencode
 from urllib.request import Request, urlopen
 from yt_dlp.networking.impersonate import ImpersonateTarget
+from yt_dlp.networking._urllib import UrllibRH, RedirectHandler
+from yt_dlp.downloader.external import FFmpegFD
+
+# For open-web URLs, keep every connect (including redirects and HLS fragments)
+# in the guarded stdlib transport. FFmpeg is only used on local media files.
+class PublicYoutubeDL(yt_dlp.YoutubeDL):
+    def build_request_director(self, handlers, preferences=None):
+        return super().build_request_director([UrllibRH])
+
+    def urlopen(self, req):
+        public_url(req if isinstance(req, str) else req.url)
+        if not isinstance(req, str) and hasattr(req, 'proxies'):
+            req.proxies = {'all': '__noproxy__'}
+        return super().urlopen(req)
+
+def guard_redirects():
+    original = RedirectHandler.redirect_request
+    def redirect(self, req, fp, code, msg, headers, newurl):
+        public_url(newurl)
+        return original(self, req, fp, code, msg, headers, newurl)
+    RedirectHandler.redirect_request = redirect
+
+def forbid_network_ffmpeg(*args, **kwargs):
+    raise ValueError('UNSUPPORTED')
+
+def on_domain(host, *domains):
+    return any(host == domain or host.endswith('.'+domain) for domain in domains)
+
+# The existing provider profiles use browser impersonation only on their
+# established permalink routes. All other URLs use the guarded transport.
+def legacy_profile(url):
+    parts=urlsplit(url);host=(parts.hostname or '').lower()
+    return (
+        host in ('youtube.com','www.youtube.com','m.youtube.com','music.youtube.com') and (
+            parts.path == '/watch' and bool(re.search(r'(?:^|&)v=[a-zA-Z0-9_-]{11}(?:&|$)',parts.query))
+            or bool(re.fullmatch(r'/(?:shorts|embed|live)/[a-zA-Z0-9_-]{11}/?',parts.path)))
+        or host in ('youtu.be','www.youtu.be') and bool(re.fullmatch(r'/[a-zA-Z0-9_-]{11}/?',parts.path))
+        or host in ('facebook.com','www.facebook.com','m.facebook.com','web.facebook.com') and bool(re.search(r'/(?:reel|videos)/[0-9]+(?:/|$)|^/(?:watch/?|video.php)$',parts.path))
+        or host == 'fb.watch' and bool(re.fullmatch(r'/[\w-]+/?',parts.path))
+    ) and parts.scheme=='https'
+
 WARNINGS=[]
 class QuietLogger:
     def debug(self, msg): pass
@@ -45,7 +73,28 @@ def options():
         extractor_retries=1, cachedir=False, playlistend=1, hls_prefer_native=True,
         js_runtimes={'deno': {}}, max_filesize=300*1024*1024,
         allowed_extractors=['default', '-generic'],
-        format='bestvideo+bestaudio/best')
+        format='bestvideo+bestaudio/best/best*')
+
+def safe_format_id(f):
+    fid=str(f['format_id'])
+    return fid if re.fullmatch(r'[a-zA-Z0-9_.-]+',fid) else format_choice(f)
+
+def format_choice(f):
+    # Exact ID comparison handles format IDs that contain syntax characters.
+    return 'best*[format_id=' + json.dumps(str(f['format_id'])) + ']'
+
+MEDIA_EXTENSIONS = frozenset('mp4 m4a m4v m4b mov mkv webm ogg ogv oga ogx opus mp3 aac flac wav avi flv ts mpeg mpg wmv wma asf aiff aif ac3 ape wv 3gp 3g2'.split())
+
+def usable_format(f):
+    if not f.get('url') or f.get('has_drm') or f.get('protocol') not in ('https','http','m3u8_native','m3u8','http_dash_segments'):
+        return False
+    if (f.get('ext') or '').lower() not in MEDIA_EXTENSIONS:
+        return False
+    try:
+        public_url(f['url'])
+    except (ValueError,TypeError,UnicodeError):
+        return False
+    return True
 
 def normalize(info):
     if not info or info.get('_type') in ('playlist', 'multi_video'):
@@ -56,11 +105,8 @@ def normalize(info):
         raise ValueError('TOO_LONG')
     if info.get('has_drm'):
         raise ValueError('DRM')
-    formats = [f for f in info.get('formats', []) if f.get('url') and not f.get('has_drm')
-        and f.get('protocol') in ('https','http','m3u8_native','m3u8','http_dash_segments')
-        and (f.get('ext') or '') not in ('mhtml','jpg','png')]
-    if not formats and info.get('url') and info.get('ext'):
-        formats = [dict(info, format_id=info.get('format_id') or 'best')]
+    candidates = info.get('formats') or ([dict(info, format_id=info.get('format_id') or 'best')] if info.get('url') and info.get('ext') else [])
+    formats = [f for f in candidates if usable_format(f)]
     # Audio-only HLS renditions can omit acodec. vcodec='none' still identifies
     # them as audio; dropping them produces silent Twitter downloads.
     audio = [f for f in formats if f.get('vcodec') == 'none' and f.get('acodec') != 'none']
@@ -77,8 +123,8 @@ def normalize(info):
         has_audio = f.get('acodec') != 'none'
         merge = not has_audio and aud is not None
         ext = ('mp4' if f.get('ext')=='mp4' and aud.get('ext') in ('m4a','mp4') else 'mkv') if merge else (f.get('ext') or 'mp4')
-        fid = str(f['format_id'])
-        selector = fid+'+'+str(aud['format_id']) if merge else fid
+        fid = safe_format_id(f)
+        selector = fid+'+'+safe_format_id(aud) if merge else fid
         size = f.get('filesize') or f.get('filesize_approx')
         if merge:
             asize = aud.get('filesize') or aud.get('filesize_approx')
@@ -91,10 +137,15 @@ def normalize(info):
         selectors[oid] = dict(format=selector, merge_output_format=ext)
     if aud:
         result.append(dict(id='audio',kind='audio',label='الصوت الأصلي',ext=aud.get('ext') or 'm4a',size=aud.get('filesize') or aud.get('filesize_approx'),approximate=not bool(aud.get('filesize'))))
-        selectors['audio'] = dict(format=str(aud['format_id']))
-    if aud or any(f.get('acodec') != 'none' for f in formats):
-        result.append(dict(id='mp3',kind='audio',label='تحويل إلى MP3',ext='mp3',size=None,approximate=True))
-        selectors['mp3'] = dict(format=str(aud['format_id']) if aud else 'bestaudio/best', postprocessors=[{'key':'FFmpegExtractAudio','preferredcodec':'mp3','preferredquality':'192'}])
+        selectors['audio'] = dict(format=safe_format_id(aud))
+    if any(f.get('acodec') != 'none' for f in formats):
+        result.append(dict(id='mp3',kind='audio',label='الصوت فقط',ext='mp3',size=None,approximate=True))
+        # Prefer audio-only, then the smallest muxed stream with audio rather
+        # than downloading the highest quality picture to discard it.
+        muxed = [f for f in formats if f not in audio and f.get('acodec') != 'none']
+        muxed.sort(key=lambda f: (not bool(f.get('acodec')), f.get('height') or 0, f.get('tbr') or 0))
+        choices = ([format_choice(aud)] if aud else []) + [format_choice(f) for f in muxed[:3]]
+        selectors['mp3'] = dict(format='/'.join(choices or ['bestaudio/best']), postprocessors=[{'key':'FFmpegExtractAudio','preferredcodec':'mp3','preferredquality':'192'}])
     if not result: raise ValueError('NO_FORMATS')
     thumbs = info.get('thumbnails') or []
     thumb = info.get('thumbnail') or (thumbs[-1].get('url') if thumbs else None)
@@ -155,15 +206,17 @@ def resolve_tiktok(url):
     if len(raw)>1024*1024:raise ValueError('UNAVAILABLE')
     return tiktok_resolver_info(url,json.loads(raw))
 
-def analyze_video(url, base):
+def analyze_video(url, base, downloader=None):
+    downloader=downloader or yt_dlp.YoutubeDL
     host=(urlsplit(url).hostname or '').lower()
-    profiles=['pot', 'browser'] if host.endswith(('youtube.com','youtu.be')) else ['default','twitter_syndication'] if host in ('x.com','www.x.com','twitter.com','www.twitter.com','mobile.twitter.com') else ['default']
+    profiles=['pot', 'browser'] if on_domain(host,'youtube.com','youtu.be','youtube-nocookie.com') else ['default','twitter_syndication'] if host in ('x.com','www.x.com','twitter.com','www.twitter.com','mobile.twitter.com') else ['default']
     last=None
     for profile in profiles:
         opt=dict(base)
         if profile!='default':opt.update(extraction_profile(profile))
+        if downloader is PublicYoutubeDL:opt.pop('impersonate',None)
         try:
-            with yt_dlp.YoutubeDL(opt) as ydl:
+            with downloader(opt) as ydl:
                 info=ydl.extract_info(url,download=False)
             public, selectors=normalize(info)
             if profile!='default':
@@ -172,7 +225,7 @@ def analyze_video(url, base):
         except Exception as exc:
             last=exc
             if profile=='default':
-                if host.endswith('tiktok.com') and any(s in str(exc).lower() for s in ('blocked','403','429','10204')):
+                if on_domain(host,'tiktok.com') and any(s in str(exc).lower() for s in ('blocked','403','429','10204')):
                     try:
                         info=resolve_tiktok(url)
                         public,selectors=normalize(info)
@@ -185,17 +238,29 @@ def analyze_video(url, base):
 
 def main():
     data = json.load(sys.stdin)
+    data['url'] = public_url(data['url'])
+    socket.socket.connect = safe_connect
+    socket.socket.connect_ex = safe_connect_ex
     opt = options()
+    downloader=yt_dlp.YoutubeDL
+    if not legacy_profile(data['url']):
+        os.environ['YTDLP_NO_PLUGINS']='1'
+        downloader=PublicYoutubeDL
+        guard_redirects()
+        FFmpegFD.real_download=forbid_network_ffmpeg
+        opt.update(allowed_extractors=['default'], proxy='', enable_file_urls=False, js_runtimes={},
+                   external_downloader={'default':'native'}, skip_unavailable_fragments=False,
+                   ffmpeg_location=os.getenv('LOCAL_MEDIA_TOOLS','/app/local-media-tools'))
     host=(urlsplit(data['url']).hostname or '').lower()
-    if host.endswith(('facebook.com','fb.watch','fb.com')):
+    if downloader is yt_dlp.YoutubeDL and on_domain(host,'facebook.com','fb.watch'):
         opt['impersonate']=ImpersonateTarget.from_str('chrome-99')
     if data['action']=='analyze':
-        if host.endswith('tiktok.com') and data.get('resolver'):
+        if on_domain(host,'tiktok.com') and data.get('resolver'):
             media=tiktok_resolver_info(data['url'],data['resolver'])
             public,selectors=normalize(media)
             for selector in selectors.values():selector['_provider']='tikwm'
         else:
-            public, selectors, media = analyze_video(data['url'], opt)
+            public, selectors, media = analyze_video(data['url'], opt, downloader)
         emit(dict(result=public, selectors=selectors, media=media))
     else:
         output=Path(data['directory']).resolve()
@@ -211,25 +276,37 @@ def main():
         provider=selector.pop('_provider',None)
         profile=selector.pop('_profile',None)
         if profile:opt.update(extraction_profile(profile))
+        if downloader is PublicYoutubeDL:opt.pop('impersonate',None)
+        mp3=any(pp.get('preferredcodec')=='mp3' for pp in selector.get('postprocessors',[]))
         opt.update(selector)
         opt.update(skip_download=False, outtmpl=str(output/'video.%(ext)s'), progress_hooks=[progress],
             continuedl=False, restrictfilenames=True, concurrent_fragment_downloads=1,
             match_filter=lambda info,**kw: 'TOO_LONG' if (info.get('duration') or 0)>1200 or info.get('is_live') else None)
-        with yt_dlp.YoutubeDL(opt) as ydl:
+        def download_media(ydl, info):
+            normalize(info)
+            if info.get('formats'):
+                info['formats']=[f for f in info['formats'] if usable_format(f)]
+            ydl.process_ie_result(info,download=True)
+
+        with downloader(opt) as ydl:
             if data.get('media'):
                 try:
-                    ydl.process_ie_result(data['media'],download=True)
+                    download_media(ydl,data['media'])
                 except Exception:
-                    if host.endswith(('youtube.com','youtu.be')):raise
+                    if on_domain(host,'youtube.com','youtu.be','youtube-nocookie.com'):raise
                     for partial in output.iterdir():
                         if partial.is_file():partial.unlink()
-                    if provider=='tikwm':ydl.process_ie_result(resolve_tiktok(data['url']),download=True)
-                    else:ydl.extract_info(data['url'],download=True)
+                    if provider=='tikwm':download_media(ydl,resolve_tiktok(data['url']))
+                    else:
+                        fresh=ydl.extract_info(data['url'],download=False)
+                        download_media(ydl,fresh)
             else:
-                ydl.extract_info(data['url'],download=True)
+                fresh=ydl.extract_info(data['url'],download=False)
+                download_media(ydl,fresh)
         files=[p for p in output.iterdir() if p.is_file() and p.suffix not in ('.part','.ytdl','.json')]
         if len(files)!=1: raise ValueError('DOWNLOAD_FAILED')
         if files[0].stat().st_size>300*1024*1024: raise ValueError('TOO_LARGE')
+        if mp3 and files[0].suffix.lower()!='.mp3':raise ValueError('NO_AUDIO')
         emit(dict(file=files[0].name))
 
 if __name__=='__main__':
@@ -237,10 +314,12 @@ if __name__=='__main__':
     except Exception as exc:
         message=str(exc)
         if WARNINGS: message+=' | '+ ' | '.join(WARNINGS[-4:])
-        code=next((c for c in ('TOO_LONG','TOO_LARGE','DRM','LIVE','PLAYLIST','NO_FORMATS','UNAVAILABLE','RESOLVER_FAILED') if c in message),None)
+        code=next((c for c in ('TOO_LONG','TOO_LARGE','DRM','LIVE','PLAYLIST','NO_FORMATS','UNAVAILABLE','RESOLVER_FAILED','BLOCKED_ADDRESS','NO_AUDIO') if c in message),None)
         lower=message.lower()
         if not code:
-            if any(x in lower for x in ('login','sign in','cookies','private','not a bot','confirm your age')): code='AUTH_REQUIRED'
+            if any(x in lower for x in ('audio codec not found','unable to obtain file audio codec','does not contain any stream','no audio stream')):code='NO_AUDIO'
+            elif 'non-public network destination' in lower:code='BLOCKED_ADDRESS'
+            elif any(x in lower for x in ('login','sign in','cookies','private','not a bot','confirm your age')): code='AUTH_REQUIRED'
             elif '404' in lower or 'not available' in lower or 'not found' in lower: code='UNAVAILABLE'
             elif 'unsupported' in lower: code='UNSUPPORTED'
             elif any(x in lower for x in ('403','429','blocked','forbidden','rate-limit')): code='PLATFORM_BLOCKED'
